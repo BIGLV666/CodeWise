@@ -3,7 +3,10 @@ package com.example.servicequiznest.service;
 import com.example.servicequiznest.exception.QuizNestErrorCode;
 import com.example.servicequiznest.support.AbstractGroupIntegrationTest;
 import com.example.servicequiznest.support.TestContainers;
+import org.example.serviceapi.dto.event.EventTypes;
+import org.example.serviceapi.dto.question.GroupQuestionCleanupDto;
 import org.example.serviceapi.exception.BizException;
+import org.example.servicecommon.event.EnvelopeCodec;
 import org.example.servicecommon.until.UserContext;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -237,5 +240,32 @@ class GroupLeaveGroupIntegrationTest extends AbstractGroupIntegrationTest {
 
         assertThat(ex).isNotNull();
         assertThat(ex.getCode()).isEqualTo(QuizNestErrorCode.GROUP_ID_REQUIRED.getCode());
+    }
+
+    @Test
+    @DisplayName("最后一人退出删组：清空题库索引，仅把本组自建题目 ID 发 MQ 清理，平台题不发")
+    void rootLeave_lastMember_cleansGroupQuestionsAndPublishesOnlyCustomIds() {
+        insertGroup(14L, ROOT, 1);
+        insertMember(ROOT, 14L, "ROOT", "APPROVED");
+        jdbcTemplate.update("insert into group_question(question_id, create_user_id, group_id, is_plat_from_question) "
+                + "values(10, ?, 14, 0), (20, ?, 14, 0), (30, ?, 14, 1)", ROOT, ROOT, ROOT);
+        jdbcTemplate.update("delete from outboxpro_outbox where event_type = ?", EventTypes.GROUP_QUESTION_CLEANUP);
+
+        UserContext.setUserId(ROOT);
+        assertThat(groupService.leaveGroup(14L, null)).isTrue();
+
+        assertGroupPurged(14L);
+        Long remaining = jdbcTemplate.queryForObject(
+                "select count(*) from group_question where group_id = 14", Long.class);
+        assertThat(remaining).as("删组后本组题库索引必须清空").isZero();
+
+        String payload = jdbcTemplate.queryForObject(
+                "select payload_json from outboxpro_outbox where event_type = ?",
+                String.class, EventTypes.GROUP_QUESTION_CLEANUP);
+        GroupQuestionCleanupDto cleanup = EnvelopeCodec.unwrap(payload, GroupQuestionCleanupDto.class);
+        assertThat(cleanup.getGroupId()).isEqualTo(14L);
+        assertThat(cleanup.getQuestionIds())
+                .as("只清理自建题，平台题只删小组索引，不能删题目本体")
+                .containsExactlyInAnyOrder(10L, 20L);
     }
 }

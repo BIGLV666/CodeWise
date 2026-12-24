@@ -31,6 +31,7 @@ import org.example.servicequestion.exception.QuestionErrorCode;
 import org.example.servicequestion.mapper.FunctionConfigMapper;
 import org.example.servicequestion.mapper.QuestionMapper;
 import org.example.servicequestion.mapper.SubmitRecordMapper;
+import org.example.servicequestion.mapper.TestCaseMapper;
 import org.example.servicequestion.vo.AgentQuestionDetailVo;
 import org.example.servicequestion.vo.QuestionVo;
 import org.redisson.api.RLock;
@@ -54,6 +55,7 @@ public class QuestionService {
     @Autowired private RedisTemplate<String, Object> redisTemplate;
     @Autowired private UserFeignClient userFeignClient;
     @Autowired private FunctionConfigMapper functionConfigMapper;
+    @Autowired private TestCaseMapper testCaseMapper;
 
     @Autowired private GroupQuestionPermissionService groupQuestionPermissionService;
 
@@ -338,22 +340,31 @@ public class QuestionService {
      * @param questionId 待回滚题目 id
      * @return 实际删除返回 true；题目不存在返回 false
      */
+    @Transactional(rollbackFor = Exception.class)
     public boolean rollbackCreatedQuestion(Long questionId) {
         if (questionId == null) {
             return false;
         }
-        return questionMapper.deleteById(questionId) > 0;
+        boolean deleted = questionMapper.deleteById(questionId) > 0;
+        // 回滚刚创建但未挂到小组的题目时，一并清理可能已写入的测试用例
+        testCaseMapper.deleteByQuestionId(questionId);
+        return deleted;
     }
 
     /**
-     * 内部补偿：批量删除小组自建题目。
+     * 内部补偿：批量删除小组自建题目及其测试用例。
      *
      * <p>按 500 一批执行，避免超大组的 IN 列表超过 SQL 参数上限；不存在的 id 直接跳过，
      * 重复投递天然幂等。仅由 MQ 清理处理器调用，不做管理员校验。</p>
      *
+     * <p><b>只删题目资产</b>（{@code question} + {@code test_case}）：
+     * {@code submit_record}、{@code judge_record}、{@code group_submit_record}
+     * 中用户的提交与判题结果必须保留，不能随题目删除而清理。</p>
+     *
      * @param questionIds 待删除题目 id
-     * @return 实际删除行数
+     * @return 实际删除的题目行数
      */
+    @Transactional(rollbackFor = Exception.class)
     public int deleteQuestionsBatch(List<Long> questionIds) {
         if (questionIds == null || questionIds.isEmpty()) {
             return 0;
@@ -361,7 +372,10 @@ public class QuestionService {
         int deleted = 0;
         for (int from = 0; from < questionIds.size(); from += 500) {
             int to = Math.min(from + 500, questionIds.size());
-            deleted += questionMapper.deleteBatchIds(questionIds.subList(from, to));
+            List<Long> chunk = questionIds.subList(from, to);
+            deleted += questionMapper.deleteBatchIds(chunk);
+            // 只清理题目资产；用户提交/判题记录表不在这里动
+            testCaseMapper.deleteByQuestionIds(chunk);
         }
         return deleted;
     }

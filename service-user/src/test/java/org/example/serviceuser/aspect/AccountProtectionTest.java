@@ -60,9 +60,10 @@ class AccountProtectionTest {
     }
 
     @Test
-    void nonLoginMethodIsIgnored() {
-        Method method = org.mockito.Mockito.mock(Method.class);
-        when(method.getName()).thenReturn("logout");
+    void nonLoginMethodIsIgnored() throws Exception {
+        // 不能用 Mockito.mock(Method.class)：inline mock maker 会破坏 java.lang.reflect.Method，
+        // 导致后续测试里 Mockito 调用真实 Method#getParameterTypes 时 NPE（依赖测试执行顺序）。
+        Method method = UserController.class.getMethod("logout");
         when(context.getMethod()).thenReturn(method);
 
         protection.doFilter(context);

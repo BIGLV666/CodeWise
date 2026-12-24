@@ -29,9 +29,18 @@ jobs:
         run: |
           # Windows 提交易丢 mvnw 执行位（100644），此处兜底修正
           chmod +x mvnw
-          ./mvnw -N -B install
-          ./mvnw -f service-api/pom.xml -B -DskipTests install
-          ./mvnw -f service-common/pom.xml -B -DskipTests install
+          # 首次运行需从 Maven Central 下载 wrapper 分发包，偶发网络失败时重试，避免整个 job 误红
+          run_mvnw() {
+            for attempt in 1 2 3; do
+              "$@" && return 0
+              echo "mvnw failed (attempt $attempt/3): $*" >&2
+              sleep 5
+            done
+            return 1
+          }
+          run_mvnw ./mvnw -N -B install
+          run_mvnw ./mvnw -f service-api/pom.xml -B -DskipTests install
+          run_mvnw ./mvnw -f service-common/pom.xml -B -DskipTests install
 
   tests:
     needs: shared-modules
@@ -61,8 +70,17 @@ jobs:
         run: |
           # Windows 提交易丢 mvnw 执行位（100644），此处兜底修正（后续步骤复用同一工作区）
           chmod +x mvnw
-          ./mvnw -N -B install
-          ./mvnw -f service-api/pom.xml -B -DskipTests install
-          ./mvnw -f service-common/pom.xml -B -DskipTests install
+          # 首次运行需从 Maven Central 下载 wrapper 分发包，偶发网络失败时重试，避免整个 job 误红
+          run_mvnw() {
+            for attempt in 1 2 3; do
+              "$@" && return 0
+              echo "mvnw failed (attempt $attempt/3): $*" >&2
+              sleep 5
+            done
+            return 1
+          }
+          run_mvnw ./mvnw -N -B install
+          run_mvnw ./mvnw -f service-api/pom.xml -B -DskipTests install
+          run_mvnw ./mvnw -f service-common/pom.xml -B -DskipTests install
       - name: Test ${{ matrix.module }}
         run: ./mvnw -f ${{ matrix.module }}/pom.xml -B test
