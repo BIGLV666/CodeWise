@@ -14,9 +14,6 @@ import java.time.LocalDateTime;
 @Builder
 @AllArgsConstructor
 @TableName("group_question")
-/*
-  TODO root用户退出小组后假如小组无人会删除小组，那么该小组的题目会变孤儿数据,所以退出时候需要发送mq消息，清理该小组的资产
-  */
 public class GroupQuestion {
     @TableId(type = IdType.AUTO)
     private Long groupQuestionId;
