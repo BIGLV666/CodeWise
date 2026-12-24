@@ -25,6 +25,8 @@ codewise:
   mq:
     enabled: true
   internal-token: ${CODEWISE_INTERNAL_TOKEN}
+  # 邀请链接拼接的前端站点地址，链接形如 {frontend-base-url}/groups?groupId=..&token=..
+  frontend-base-url: ${FRONTEND_BASE_URL:https://oj.biglv.asia}
 
 # 生产者服务：邀请码事件与业务写入同事务进入 outboxpro_outbox，由 Relay 至少一次投递。
 # poll-interval 必须写纯毫秒：库默认的 "1000ms" 需要 Spring Framework 6.2，

@@ -16,6 +16,7 @@ import com.example.servicequiznest.service.GroupQuestionService;
 import com.example.servicequiznest.service.GroupService;
 import com.example.servicequiznest.vo.GroupMembershipVo;
 import com.example.servicequiznest.vo.GroupQuestionVo;
+import com.example.servicequiznest.vo.GroupVO;
 import com.example.servicequiznest.vo.MemberVO;
 import com.example.servicequiznest.vo.UserGroup;
 import io.github.biglv666.apigovernance.annotation.RateLimit;
@@ -199,6 +200,32 @@ public class GroupController {
         groupService.sendJoinTokenById(
                 groupId, sendJoinTokenDto.getToUserId(), sendJoinTokenDto.getContent());
         return Result.success("邀请码已发送");
+    }
+
+    /**
+     * 生成小组邀请链接（仅本组 ROOT/ADMIN，且仅 INVITE 小组）。
+     *
+     * <p>链接只绑定小组不绑定用户，24 小时内有效且一次性使用；每组最多保留 20 个有效链接。</p>
+     */
+    @PostMapping("/{groupId}/invitation-link")
+    @RateLimit(limit = 10, window = 60)
+    public Result<String> buildInvitationLink(@PathVariable Long groupId) {
+        // 必须走 (data, message) 重载：Result.success(String) 是 message 重载，会把链接放进 message。
+        return Result.success(groupService.buildGroupInvitationLink(groupId), "success");
+    }
+
+    /**
+     * 小组列表游标分页（按 group_id 升序）。
+     *
+     * @param lastGroupId 上一页返回的 nextCursor，首页不传
+     * @param pageSize    每页条数，默认 20，上限 50
+     */
+    @GetMapping("/cursor")
+    @RateLimit(limit = 100, window = 60)
+    public Result<CursorPageResult<GroupVO>> cursorGroups(
+            @RequestParam(required = false) Long lastGroupId,
+            @RequestParam(required = false) Integer pageSize) {
+        return Result.success(groupService.CursorGroups(lastGroupId, pageSize));
     }
 
     /**

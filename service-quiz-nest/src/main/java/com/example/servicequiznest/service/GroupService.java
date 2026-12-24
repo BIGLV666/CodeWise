@@ -12,10 +12,12 @@ import com.example.servicequiznest.exception.QuizNestErrorCode;
 import com.example.servicequiznest.mapper.GroupMapper;
 import com.example.servicequiznest.mapper.GroupMemberMapper;
 import com.example.servicequiznest.util.check.CheckGroup;
+import com.example.servicequiznest.vo.GroupVO;
 import com.example.servicequiznest.vo.MemberVO;
 import com.example.servicequiznest.vo.GroupMembershipVo;
 import com.example.servicequiznest.vo.UserGroup;
 import lombok.extern.slf4j.Slf4j;
+import org.example.serviceapi.dto.CursorPageResult;
 import org.example.serviceapi.dto.Result;
 import org.example.serviceapi.dto.event.EventTypes;
 import org.example.serviceapi.dto.quizNest.ApproveResult;
@@ -23,13 +25,18 @@ import org.example.serviceapi.dto.quizNest.JoinToken;
 import org.example.serviceapi.dto.user.UserDto;
 import org.example.serviceapi.exception.BizException;
 import org.example.serviceapi.exception.CommonErrorCode;
+import org.example.serviceapi.exception.ErrorCode;
 import org.example.serviceapi.feign.UserFeignClient;
 import org.example.servicecommon.RedisDto.RedisContext;
 import org.example.servicecommon.until.UserContext;
 import org.outboxpro.core.OutboxProPublisher;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.ConcurrencyFailureException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.data.redis.core.script.RedisScript;
+import org.springframework.data.redis.serializer.StringRedisSerializer;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -41,10 +48,9 @@ import java.lang.reflect.Method;
 import java.security.SecureRandom;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.List;
-import java.util.Map;
-import java.util.UUID;
+import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 /**
  * 小组业务：建组/改组、退出与 root 晋升、自由/审批/邀请三种加入方式。
@@ -54,6 +60,10 @@ import java.util.concurrent.TimeUnit;
  * 经 OutboxPro 投递 {@code GROUP_JOIN_TOKEN} 事件；service-message 消费后写
  * notification_center 站内信并尽力 WebSocket 推送。邀请码与被邀请人 + 小组绑定，
  * 一次性使用（加入成功后删除），重新发送会覆盖旧码。</p>
+ *
+ * <p>邀请链接链路：ROOT/ADMIN 在 {@link #buildGroupInvitationLink} 中生成可分享的链接，
+ * 链接只绑定小组、不绑定用户，24 小时内有效且一次性使用（每组最多保留 20 个有效链接）；
+ * 任何登录用户携带链接中的令牌加入成功后，链接立即失效。</p>
  */
 @Slf4j
 @Service
@@ -69,6 +79,105 @@ public class GroupService {
     private static final DateTimeFormatter MESSAGE_TIME_FORMATTER =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    /** 随机邀请码与同组已有链接冲突时的最大重试次数。 */
+    private static final int GROUP_INVITE_TOKEN_MAX_ATTEMPTS = 5;
+
+    /**
+     * 创建小组邀请链接令牌（原子操作：清理过期链接 -> 校验 20 个上限 -> 写入 Hash）。
+     * KEYS[1] = 小组邀请链接 Hash；ARGV = token, nowMs, ttlMs, limit。
+     * 返回 '1' 成功、'0' 达到上限、'-1' 令牌重复。Hash value 形如 {@code A:<expireAtMs>}（可用）
+     * 或 {@code C:<claimId>:<expireAtMs>}（已在加入事务中被占用）。
+     */
+    private static final RedisScript<String> CREATE_GROUP_INVITE_TOKEN_SCRIPT = new DefaultRedisScript<>("""
+            local key = KEYS[1]
+            local token = ARGV[1]
+            local now = tonumber(ARGV[2])
+            local ttlMs = tonumber(ARGV[3])
+            local limit = tonumber(ARGV[4])
+            local entries = redis.call('HGETALL', key)
+            for i = 1, #entries, 2 do
+                local field = entries[i]
+                local value = entries[i + 1]
+                local exp = string.match(value, ':(%d+)$')
+                if (not exp) or tonumber(exp) <= now then
+                    redis.call('HDEL', key, field)
+                end
+            end
+            if redis.call('HLEN', key) >= limit then
+                return '0'
+            end
+            if redis.call('HEXISTS', key, token) == 1 then
+                return '-1'
+            end
+            local expireAt = now + ttlMs
+            redis.call('HSET', key, token, 'A:' .. expireAt)
+            redis.call('PEXPIRE', key, ttlMs)
+            return '1'
+            """, String.class);
+
+    /**
+     * 原子占用一枚可用链接令牌，防止同一链接被两个用户并发加入。
+     * ARGV = token, nowMs, claimId；成功返回令牌到期毫秒，失败返回 '0'。
+     */
+    private static final RedisScript<String> CLAIM_GROUP_INVITE_TOKEN_SCRIPT = new DefaultRedisScript<>("""
+            local value = redis.call('HGET', KEYS[1], ARGV[1])
+            if not value then
+                return '0'
+            end
+            local now = tonumber(ARGV[2])
+            local exp = string.match(value, ':(%d+)$')
+            if (not exp) or tonumber(exp) <= now then
+                redis.call('HDEL', KEYS[1], ARGV[1])
+                return '0'
+            end
+            if string.sub(value, 1, 1) ~= 'A' then
+                return '0'
+            end
+            redis.call('HSET', KEYS[1], ARGV[1], 'C:' .. ARGV[3] .. ':' .. exp)
+            return exp
+            """, String.class);
+
+    /**
+     * 加入事务回滚时归还本次占用的令牌（仅当仍是同一 claimId 占用时才归还）。
+     * ARGV = token, claimId, nowMs；成功返回 '1'。
+     */
+    private static final RedisScript<String> RELEASE_GROUP_INVITE_TOKEN_SCRIPT = new DefaultRedisScript<>("""
+            local value = redis.call('HGET', KEYS[1], ARGV[1])
+            if not value then
+                return '0'
+            end
+            local prefix = 'C:' .. ARGV[2] .. ':'
+            if string.sub(value, 1, #prefix) ~= prefix then
+                return '0'
+            end
+            local exp = string.match(value, ':(%d+)$')
+            if (not exp) or tonumber(exp) <= tonumber(ARGV[3]) then
+                redis.call('HDEL', KEYS[1], ARGV[1])
+                return '0'
+            end
+            redis.call('HSET', KEYS[1], ARGV[1], 'A:' .. exp)
+            return '1'
+            """, String.class);
+
+    /**
+     * 加入事务提交后删除已使用的链接令牌（仅当仍是同一 claimId 占用时才删除）。
+     * ARGV = token, claimId；成功返回 '1'。
+     */
+    private static final RedisScript<String> CONSUME_GROUP_INVITE_TOKEN_SCRIPT = new DefaultRedisScript<>("""
+            local value = redis.call('HGET', KEYS[1], ARGV[1])
+            if not value then
+                return '0'
+            end
+            local prefix = 'C:' .. ARGV[2] .. ':'
+            if string.sub(value, 1, #prefix) ~= prefix then
+                return '0'
+            end
+            redis.call('HDEL', KEYS[1], ARGV[1])
+            return '1'
+            """, String.class);
+
+    @Value("${codewise.frontend-base-url:https://oj.biglv.asia}")
+    private String frontendBaseUrl = "https://oj.biglv.asia";
 
     private final GroupMapper groupMapper;
     private final GroupMemberMapper groupMemberMapper;
@@ -493,10 +602,12 @@ public class GroupService {
     }
 
     /**
-     * 凭邀请码加入仅邀请小组。
+     * 凭邀请码或邀请链接令牌加入仅邀请小组。
      *
-     * <p>邀请码与 (被邀请人, 小组) 绑定，校验通过后走与自由加入相同的落库逻辑；
-     * 加入事务提交后才删除邀请码——加入失败（如重复加入）时邀请码仍然有效。</p>
+     * <p>兼容两类令牌：站内信邀请码绑定 (被邀请人, 小组)；邀请链接令牌只绑定小组，
+     * 任意登录用户可用且仅能成功使用一次。链接令牌在事务内先用 Lua 原子占用，
+     * 事务提交后删除；若加入失败（如已是成员、并发冲突回滚），再按 claimId CAS 归还，
+     * 保证失败不消耗链接、并发下同一条链接只有一个人能加入。</p>
      */
     private void joinINVITE(Long groupId, String token) {
         String normalized = token == null ? null : token.trim();
@@ -504,23 +615,118 @@ public class GroupService {
             throw new BizException(QuizNestErrorCode.NOT_GROUP_JOIN_TOKEN);
         }
         Long userId = UserContext.getUserId();
-        boolean valid;
+        boolean personalValid;
         try {
-            valid = checkJoinToken(userId, normalized, groupId);
+            personalValid = checkJoinToken(userId, normalized, groupId);
         } catch (RuntimeException e) {
             log.error("校验邀请码失败,userId={},groupId={}", userId, groupId, e);
             throw new BizException(QuizNestErrorCode.JOIN_GROUP_FAILED, e);
         }
-        if (!valid) {
+        if (personalValid) {
+            joinFREEGroup(groupId);
+            deleteJoinTokenAfterCommit(userId, groupId);
+            return;
+        }
+
+        String claimId = UUID.randomUUID().toString();
+        long expireAtMillis;
+        try {
+            expireAtMillis = claimGroupInviteToken(groupId, normalized, claimId);
+        } catch (RuntimeException e) {
+            log.error("校验小组邀请链接失败,userId={},groupId={}", userId, groupId, e);
+            throw new BizException(QuizNestErrorCode.JOIN_GROUP_FAILED, e);
+        }
+        if (expireAtMillis <= 0) {
             throw new BizException(QuizNestErrorCode.NOT_GROUP_JOIN_TOKEN);
         }
-        joinFREEGroup(groupId);
-        deleteJoinTokenAfterCommit(userId, groupId);
+
+        String hashKey = RedisContext.joinGroupTokenKey(groupId);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    consumeGroupInviteToken(hashKey, normalized, claimId);
+                }
+
+                @Override
+                public void afterCompletion(int status) {
+                    if (status != STATUS_COMMITTED) {
+                        releaseGroupInviteToken(hashKey, normalized, claimId);
+                    }
+                }
+            });
+            joinFREEGroup(groupId);
+            return;
+        }
+        try {
+            joinFREEGroup(groupId);
+        } catch (RuntimeException e) {
+            releaseGroupInviteToken(hashKey, normalized, claimId);
+            throw e;
+        }
+        consumeGroupInviteToken(hashKey, normalized, claimId);
     }
 
     private boolean checkJoinToken(Long userId, String token, Long groupId) {
         Object stored = redisTemplate.opsForValue().get(joinTokenKey(userId, groupId));
         return stored != null && token.equals(String.valueOf(stored));
+    }
+
+    /** 原子占用小组邀请链接令牌；返回到期毫秒，0 表示不存在/已过期/已被占用。 */
+    private long claimGroupInviteToken(Long groupId, String token, String claimId) {
+        String result = evalGroupInviteScript(
+                CLAIM_GROUP_INVITE_TOKEN_SCRIPT,
+                RedisContext.joinGroupTokenKey(groupId),
+                token, String.valueOf(System.currentTimeMillis()), claimId);
+        if (result == null) {
+            return 0L;
+        }
+        try {
+            return Long.parseLong(result);
+        } catch (NumberFormatException e) {
+            log.error("占用小组邀请链接返回异常: groupId={}, result={}", groupId, result, e);
+            return 0L;
+        }
+    }
+
+    private void consumeGroupInviteToken(String hashKey, String token, String claimId) {
+        try {
+            String result = evalGroupInviteScript(
+                    CONSUME_GROUP_INVITE_TOKEN_SCRIPT, hashKey, token, claimId);
+            if (!"1".equals(result)) {
+                log.warn("小组邀请链接消费标记未命中，可能已过期或被清理: key={}", hashKey);
+            }
+        } catch (RuntimeException e) {
+            // 已处于 CLAIMED 状态，删除失败也不会被他人复用；等待 Hash TTL 自然过期
+            log.warn("小组邀请链接已使用但删除失败，等待 TTL 自然过期: key={}", hashKey, e);
+        }
+    }
+
+    private void releaseGroupInviteToken(String hashKey, String token, String claimId) {
+        try {
+            String result = evalGroupInviteScript(
+                    RELEASE_GROUP_INVITE_TOKEN_SCRIPT,
+                    hashKey, token, claimId, String.valueOf(System.currentTimeMillis()));
+            if (!"1".equals(result)) {
+                log.warn("小组邀请链接归还未命中，可能已过期或被清理: key={}", hashKey);
+            }
+        } catch (RuntimeException e) {
+            // 归还失败只会让本次链接提前作废，不会造成重复使用
+            log.warn("小组邀请链接归还失败: key={}", hashKey, e);
+        }
+    }
+
+    /**
+     * 用裸字符串参数/结果执行邀请链接 Lua：RedisTemplate 的 Jackson value serializer
+     * 会给值加引号并带类型信息，脚本里的状态/时间戳必须按原始字符串读写。
+     */
+    private String evalGroupInviteScript(RedisScript<String> script, String key, String... args) {
+        return redisTemplate.execute(
+                script,
+                StringRedisSerializer.UTF_8,
+                StringRedisSerializer.UTF_8,
+                List.of(key),
+                (Object[]) args);
     }
 
     private String joinTokenKey(Long userId, Long groupId) {
@@ -915,6 +1121,175 @@ public class GroupService {
 
     }
 
+    /**
+     * 小组列表游标分页：按自增主键 {@code group_id} 升序翻页，翻页不重不漏。
+     *
+     * <p>每次多查一条判断 {@code hasNext}，{@code nextCursor} 始终返回本页最后一条
+     * <b>已返回</b>记录的小组 ID（多查出来的那条不进入游标，避免下一页被跳过）。
+     * 小组创建人信息通过 {@link UserFeignClient#getUserList(List)} 批量补齐，避免 N+1。</p>
+     *
+     * @param lastGroupId 上一页 {@code nextCursor}，为空或非正数表示第一页
+     * @param pageSize    每页条数，为空/非正数取默认 20，超过上限按 50 截断
+     * @return 自定义分页结果 {@link CursorPageResult<GroupVO>}
+     */
+    public CursorPageResult<GroupVO> CursorGroups(Long lastGroupId, Integer pageSize) {
+        Long userId = UserContext.getUserId();
+        if (userId == null || userId <= 0) {
+            throw new BizException(CommonErrorCode.TOKEN_INVALID);
+        }
+
+        int limit = normalizeGroupPageSize(pageSize);
+        try {
+            QueryWrapper<Group> wrapper = new QueryWrapper<Group>()
+                    .orderByAsc("group_id")
+                    .last("LIMIT " + (limit + 1));
+            if (lastGroupId != null && lastGroupId > 0) {
+                wrapper.gt("group_id", lastGroupId);
+            }
+            List<Group> groups = groupMapper.selectList(wrapper);
+            if (groups == null || groups.isEmpty()) {
+                return new CursorPageResult<>(List.of(), null, false, 0L);
+            }
+
+            boolean hasNext = groups.size() > limit;
+            List<Group> pageGroups = hasNext
+                    ? new ArrayList<>(groups.subList(0, limit))
+                    : groups;
+            Long nextCursor = hasNext ? pageGroups.getLast().getGroupId() : null;
+
+            Set<Long> ownerIds = pageGroups.stream()
+                    .map(Group::getUserId)
+                    .filter(Objects::nonNull)
+                    .collect(Collectors.toCollection(LinkedHashSet::new));
+            Map<Long, UserDto> users = Collections.emptyMap();
+            if (!ownerIds.isEmpty()) {
+                Result<Map<Long, UserDto>> body;
+                try {
+                    body = userFeignClient.getUserList(new ArrayList<>(ownerIds));
+                } catch (RuntimeException e) {
+                    log.error("获取小组创建人信息失败，ownerIds={}", ownerIds, e);
+                    throw new BizException(CommonErrorCode.DOWNSTREAM_UNAVAILABLE, e);
+                }
+                if (body == null || !Integer.valueOf(200).equals(body.getCode())) {
+                    throw new BizException(CommonErrorCode.DOWNSTREAM_UNAVAILABLE);
+                }
+                if (body.getData() != null) {
+                    users = body.getData();
+                }
+            }
+
+            Map<Long, UserDto> ownerMap = users;
+            List<GroupVO> records = pageGroups.stream()
+                    .map(group -> toGroupVO(group, ownerMap.get(group.getUserId())))
+                    .toList();
+            return new CursorPageResult<>(records, nextCursor, hasNext, (long) records.size());
+        } catch (BizException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            log.error("获取小组列表失败，lastGroupId={}, pageSize={}", lastGroupId, pageSize, e);
+            throw new BizException(CommonErrorCode.DOWNSTREAM_UNAVAILABLE, e);
+        }
+    }
+
+    private int normalizeGroupPageSize(Integer pageSize) {
+        if (pageSize == null || pageSize <= 0) {
+            return 20;
+        }
+        return Math.min(pageSize, 50);
+    }
+    /**
+     * 构建小组邀请链接（可点击链接，接收者打开后携带 groupId + token 直接走加入流程）。
+     *
+     * <p>每个小组最多保留 20 个有效邀请链接，超出时拒绝；每条链接只绑定小组、不绑定用户，
+     * 有效期 24 小时，过期自动失效；同一条链接只允许一个用户成功加入（一次性消费）。</p>
+     *
+     * @param groupId 小组 id
+     * @return 前端邀请链接，形如 {@code https://<frontend>/groups?groupId=1&token=012345}
+     */
+    public String buildGroupInvitationLink(Long groupId) {
+        Long userId = UserContext.getUserId();
+        if (userId == null || userId <= 0) {
+            throw new BizException(CommonErrorCode.TOKEN_INVALID);
+        }
+        if (groupId == null || groupId <= 0) {
+            throw new BizException(QuizNestErrorCode.INVALID_GROUP_ID);
+        }
+
+        GroupMember member = requireApprovedMember(groupId, userId);
+        if (!GroupMemberRole.ROOT.equals(member.getRole())
+                && !GroupMemberRole.ADMIN.equals(member.getRole())) {
+            throw new BizException(QuizNestErrorCode.NO_PERMISSION_SEND_JOIN_TOKEN);
+        }
+        Group group = groupMapper.selectById(groupId);
+        if (group == null) {
+            throw new BizException(QuizNestErrorCode.NOTFOUND_GROUP);
+        }
+        if (!GroupType.INVITE.equals(group.getGroupType())) {
+            throw new BizException(QuizNestErrorCode.GROUP_NOT_INVITE);
+        }
+
+        String token = createGroupInvitationToken(groupId);
+        return buildInvitationLink(groupId, token);
+    }
+
+    /**
+     * 生成并落库一枚小组邀请链接令牌：清除过期链接后校验 20 个上限，
+     * 随机码碰撞时重新生成（同一小组内令牌唯一）。
+     */
+    private String createGroupInvitationToken(Long groupId) {
+        String hashKey = RedisContext.joinGroupTokenKey(groupId);
+        long now = System.currentTimeMillis();
+        String ttlMillis = String.valueOf(RedisContext.GROUP_INVITE_LINK_TTL_SECONDS * 1000L);
+        String limit = String.valueOf(RedisContext.GROUP_INVITE_LINK_LIMIT);
+        for (int attempt = 1; attempt <= GROUP_INVITE_TOKEN_MAX_ATTEMPTS; attempt++) {
+            String token = generateJoinToken();
+            String result;
+            try {
+                result = evalGroupInviteScript(
+                        CREATE_GROUP_INVITE_TOKEN_SCRIPT, hashKey,
+                        token, String.valueOf(now), ttlMillis, limit);
+            } catch (RuntimeException e) {
+                log.error("创建小组邀请链接失败,userId={},groupId={}", UserContext.getUserId(), groupId, e);
+                throw new BizException(QuizNestErrorCode.CREATE_GROUP_INVITE_LINK_FAILED, e);
+            }
+            if ("1".equals(result)) {
+                return token;
+            }
+            if ("0".equals(result)) {
+                throw new BizException(QuizNestErrorCode.GROUP_INVITE_LINK_LIMIT_REACHED);
+            }
+            // "-1"：同组随机码碰撞，换一枚重试
+        }
+        log.error("创建小组邀请链接失败：随机码连续冲突, groupId={}", groupId);
+        throw new BizException(QuizNestErrorCode.CREATE_GROUP_INVITE_LINK_FAILED);
+    }
+
+    private String buildInvitationLink(Long groupId, String token) {
+        String path = "/groups?groupId=" + groupId + "&token=" + token;
+        String base = frontendBaseUrl == null ? "" : frontendBaseUrl.trim();
+        while (base.endsWith("/")) {
+            base = base.substring(0, base.length() - 1);
+        }
+        return base.isEmpty() ? path : base + path;
+    }
+
+
+
+    private GroupVO toGroupVO(Group group, UserDto user) {
+        return new GroupVO(
+                group.getGroupId(),
+                group.getGroupName(),
+                group.getGroupDescription(),
+                group.getUserId(),
+                group.getGroupType(),
+                group.getMemberCount(),
+                user == null ? null : user.getNickName(),
+                user == null ? null : user.getAvatarUrl()
+        );
+    }
+
+
+
     private void addAndPublish(boolean is,String context,Long groupId,Long toUserId,String groupName)  {
         // 只有状态迁移 + 人数 + Outbox 写入需要原子性；调用方的权限/存在性校验和
         // 消息组装都留在事务外，避免把只读查询和后续远程调用拖进长事务。
@@ -1009,10 +1384,4 @@ public class GroupService {
 
         addAndPublish(is,context,member.getGroupId(),member.getUserId(),group.getGroupName());
     }
-
-
-
-
-
-
 }

@@ -10,6 +10,7 @@ import org.example.serviceapi.dto.event.EventTypes;
 import org.example.serviceapi.dto.quizNest.JoinToken;
 import org.example.serviceapi.dto.user.UserDto;
 import org.example.serviceapi.exception.BizException;
+import org.example.serviceapi.exception.CommonErrorCode;
 import org.example.serviceapi.feign.UserFeignClient;
 import org.example.servicecommon.RedisDto.RedisContext;
 import org.example.servicecommon.event.EnvelopeCodec;
@@ -21,12 +22,14 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.serializer.StringRedisSerializer;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -420,6 +423,195 @@ class GroupInviteIntegrationTest extends AbstractGroupIntegrationTest {
                 result.total(), result.success(), outboxCount());
     }
 
+    // ---------- 邀请链接（只绑定小组，不绑定人） ----------
+
+    @Test
+    @DisplayName("邀请链接：返回可点击链接，令牌 24 小时有效，任意登录用户可用一次后失效")
+    void buildInviteLink_clickableAndOneTimeForAnyUser() {
+        long groupId = createInviteGroup();
+        UserContext.setUserId(ROOT);
+
+        String link = groupService.buildGroupInvitationLink(groupId);
+        String token = tokenFromLink(link);
+
+        assertThat(link)
+                .startsWith("https://")
+                .contains("/groups?groupId=" + groupId + "&token=");
+        assertThat(token).matches("\\d{6}");
+        assertThat(groupLinkCount(groupId)).isEqualTo(1L);
+        assertThat(redisTemplate.getExpire(groupLinkKey(groupId), TimeUnit.SECONDS))
+                .isBetween(RedisContext.GROUP_INVITE_LINK_TTL_SECONDS - 5,
+                        RedisContext.GROUP_INVITE_LINK_TTL_SECONDS);
+
+        UserContext.setUserId(MEMBER2);
+        groupService.joinGroup(groupId, token);
+        assertThat(statusOf(MEMBER2, groupId)).isEqualTo("APPROVED");
+        assertThat(groupLinkCount(groupId)).as("链接使用成功后应立即删除").isZero();
+        assertInvariants(groupId);
+
+        UserContext.setUserId(MEMBER);
+        BizException reused = catchThrowableOfType(
+                () -> groupService.joinGroup(groupId, token), BizException.class);
+        assertThat(reused.getCode()).isEqualTo(QuizNestErrorCode.NOT_GROUP_JOIN_TOKEN.getCode());
+        assertThat(rowCount("group_id = ? and user_id = ?", groupId, MEMBER)).isZero();
+        assertInvariants(groupId);
+    }
+
+    @Test
+    @DisplayName("邀请链接：每组最多 20 个有效链接，第 21 个被拒绝")
+    void buildInviteLink_rejectsAboveTwenty() {
+        long groupId = createInviteGroup();
+        UserContext.setUserId(ROOT);
+
+        for (int i = 0; i < RedisContext.GROUP_INVITE_LINK_LIMIT; i++) {
+            assertThat(tokenFromLink(groupService.buildGroupInvitationLink(groupId))).matches("\\d{6}");
+        }
+        assertThat(groupLinkCount(groupId)).isEqualTo(RedisContext.GROUP_INVITE_LINK_LIMIT);
+
+        BizException limited = catchThrowableOfType(
+                () -> groupService.buildGroupInvitationLink(groupId), BizException.class);
+        assertThat(limited.getCode()).isEqualTo(QuizNestErrorCode.GROUP_INVITE_LINK_LIMIT_REACHED.getCode());
+        assertThat(groupLinkCount(groupId)).isEqualTo(RedisContext.GROUP_INVITE_LINK_LIMIT);
+    }
+
+    @Test
+    @DisplayName("邀请链接：普通成员/非成员/非邀请制小组均拒绝生成")
+    void buildInviteLink_permissionAndTypeChecks() {
+        long groupId = createInviteGroup();
+        insertMember(MEMBER, groupId, "MEMBER", "APPROVED");
+        jdbcTemplate.update("update `group` set member_count = 2 where group_id = ?", groupId);
+
+        UserContext.setUserId(MEMBER);
+        BizException member = catchThrowableOfType(
+                () -> groupService.buildGroupInvitationLink(groupId), BizException.class);
+        assertThat(member.getCode()).isEqualTo(QuizNestErrorCode.NO_PERMISSION_SEND_JOIN_TOKEN.getCode());
+
+        UserContext.setUserId(MEMBER2);
+        BizException outsider = catchThrowableOfType(
+                () -> groupService.buildGroupInvitationLink(groupId), BizException.class);
+        assertThat(outsider.getCode()).isEqualTo(QuizNestErrorCode.NOTFOUND_USER_IN_GROUP.getCode());
+
+        UserContext.setUserId(ROOT);
+        long freeGroupId = groupService.cerateGroup(createGroupDto("自由小组", "FREE")).getGroupId();
+        BizException notInvite = catchThrowableOfType(
+                () -> groupService.buildGroupInvitationLink(freeGroupId), BizException.class);
+        assertThat(notInvite.getCode()).isEqualTo(QuizNestErrorCode.GROUP_NOT_INVITE.getCode());
+        assertThat(groupLinkCount(groupId)).isZero();
+    }
+
+    @Test
+    @DisplayName("邀请链接：加入失败（已是成员）不消耗链接，其他用户仍可使用")
+    void joinWithInviteLink_failedJoinRestoresToken() {
+        long groupId = createInviteGroup();
+        insertMember(MEMBER, groupId, "MEMBER", "APPROVED");
+        jdbcTemplate.update("update `group` set member_count = 2 where group_id = ?", groupId);
+        UserContext.setUserId(ROOT);
+        String token = tokenFromLink(groupService.buildGroupInvitationLink(groupId));
+
+        UserContext.setUserId(MEMBER);
+        BizException already = catchThrowableOfType(
+                () -> groupService.joinGroup(groupId, token), BizException.class);
+        assertThat(already.getCode()).isEqualTo(QuizNestErrorCode.HAVE_JOINED.getCode());
+        assertThat(groupLinkCount(groupId)).as("失败的加入请求不能消耗链接").isEqualTo(1L);
+
+        UserContext.setUserId(MEMBER2);
+        groupService.joinGroup(groupId, token);
+        assertThat(statusOf(MEMBER2, groupId)).isEqualTo("APPROVED");
+        assertThat(groupLinkCount(groupId)).isZero();
+        assertInvariants(groupId);
+    }
+
+    @Test
+    @DisplayName("邀请链接：过期令牌不可用，且不影响有效令牌")
+    void joinWithExpiredInviteLink_rejected() {
+        long groupId = createInviteGroup();
+        UserContext.setUserId(ROOT);
+        String link = groupService.buildGroupInvitationLink(groupId);
+        String token = tokenFromLink(link);
+        setGroupLinkValue(groupId, token, "A:1");
+
+        UserContext.setUserId(MEMBER2);
+        BizException expired = catchThrowableOfType(
+                () -> groupService.joinGroup(groupId, token), BizException.class);
+        assertThat(expired.getCode()).isEqualTo(QuizNestErrorCode.NOT_GROUP_JOIN_TOKEN.getCode());
+        assertThat(rowCount("group_id = ? and user_id = ?", groupId, MEMBER2)).isZero();
+        assertInvariants(groupId);
+    }
+
+    @Test
+    @DisplayName("邀请链接：ADMIN 也可以生成，错误令牌不消耗有效链接")
+    void buildAndJoinInviteLink_adminAllowedAndWrongTokenKeepsLink() {
+        long groupId = createInviteGroup();
+        insertMember(ADMIN, groupId, "ADMIN", "APPROVED");
+        jdbcTemplate.update("update `group` set member_count = 2 where group_id = ?", groupId);
+
+        UserContext.setUserId(ADMIN);
+        String token = tokenFromLink(groupService.buildGroupInvitationLink(groupId));
+        assertThat(token).matches("\\d{6}");
+
+        String wrong = token.equals("000000") ? "000001" : "000000";
+        UserContext.setUserId(MEMBER2);
+        BizException wrongToken = catchThrowableOfType(
+                () -> groupService.joinGroup(groupId, wrong), BizException.class);
+        assertThat(wrongToken.getCode()).isEqualTo(QuizNestErrorCode.NOT_GROUP_JOIN_TOKEN.getCode());
+        assertThat(groupLinkCount(groupId)).as("错误令牌不能消耗链接").isEqualTo(1L);
+
+        groupService.joinGroup(groupId, token);
+        assertThat(statusOf(MEMBER2, groupId)).isEqualTo("APPROVED");
+        assertThat(groupLinkCount(groupId)).isZero();
+        assertInvariants(groupId);
+    }
+
+    @Test
+    @DisplayName("邀请链接：未登录与非法小组 ID 直接拒绝")
+    void buildInviteLink_rejectsAnonymousAndInvalidGroupId() {
+        long groupId = createInviteGroup();
+
+        UserContext.clear();
+        BizException anonymous = catchThrowableOfType(
+                () -> groupService.buildGroupInvitationLink(groupId), BizException.class);
+        assertThat(anonymous.getCode()).isEqualTo(CommonErrorCode.TOKEN_INVALID.getCode());
+
+        UserContext.setUserId(ROOT);
+        BizException nullId = catchThrowableOfType(
+                () -> groupService.buildGroupInvitationLink(null), BizException.class);
+        assertThat(nullId.getCode()).isEqualTo(QuizNestErrorCode.INVALID_GROUP_ID.getCode());
+
+        BizException zeroId = catchThrowableOfType(
+                () -> groupService.buildGroupInvitationLink(0L), BizException.class);
+        assertThat(zeroId.getCode()).isEqualTo(QuizNestErrorCode.INVALID_GROUP_ID.getCode());
+        assertThat(groupLinkCount(groupId)).isZero();
+    }
+
+    @Test
+    @DisplayName("压测：50 个不同用户并发点击同一邀请链接，只有 1 人能加入")
+    void concurrentJoin_inviteLink_exactlyOneWinner() throws InterruptedException {
+        long groupId = createInviteGroup();
+        UserContext.setUserId(ROOT);
+        String token = tokenFromLink(groupService.buildGroupInvitationLink(groupId));
+
+        List<Runnable> tasks = new ArrayList<>();
+        for (int i = 0; i < 50; i++) {
+            long userId = 2000L + i;
+            tasks.add(() -> {
+                UserContext.setUserId(userId);
+                groupService.joinGroup(groupId, token);
+            });
+        }
+        LoadResult result = runConcurrently(tasks, 32);
+
+        assertThat(result.success()).as("同一邀请链接并发加入只能成功 1 次").isEqualTo(1);
+        assertThat(result.failures()).allSatisfy(t -> {
+            assertThat(t).isInstanceOf(BizException.class);
+            assertThat(((BizException) t).getCode())
+                    .isEqualTo(QuizNestErrorCode.NOT_GROUP_JOIN_TOKEN.getCode());
+        });
+        assertThat(approvedCountOf(groupId)).isEqualTo(2L);
+        assertThat(memberCountOf(groupId)).isEqualTo(2L);
+        assertThat(groupLinkCount(groupId)).isZero();
+        assertInvariants(groupId);
+    }
+
     // ---------- 夹具 ----------
 
     private long createInviteGroup() {
@@ -472,6 +664,34 @@ class GroupInviteIntegrationTest extends AbstractGroupIntegrationTest {
 
     private String sendLockKey(long groupId, long userId) {
         return RedisContext.JOIN_GROUP_TOKEN_SEND_LOCK_KEY + ":" + userId + ":" + groupId;
+    }
+
+    private String groupLinkKey(long groupId) {
+        return RedisContext.joinGroupTokenKey(groupId);
+    }
+
+    private String tokenFromLink(String link) {
+        int index = link.indexOf("token=");
+        assertThat(index).as("邀请链接应包含 token 参数: %s", link).isPositive();
+        return link.substring(index + "token=".length());
+    }
+
+    private long groupLinkCount(long groupId) {
+        byte[] key = groupLinkKey(groupId).getBytes(StandardCharsets.UTF_8);
+        Long count = redisTemplate.execute(
+                (RedisCallback<Long>) connection -> connection.hashCommands().hLen(key));
+        return count == null ? 0L : count;
+    }
+
+    private void setGroupLinkValue(long groupId, String token, String value) {
+        StringRedisSerializer serializer = StringRedisSerializer.UTF_8;
+        byte[] key = serializer.serialize(groupLinkKey(groupId));
+        byte[] field = serializer.serialize(token);
+        byte[] val = serializer.serialize(value);
+        redisTemplate.execute((RedisCallback<Object>) connection -> {
+            connection.hashCommands().hSet(key, field, val);
+            return null;
+        });
     }
 
     private long outboxCount() {

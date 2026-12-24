@@ -17,6 +17,7 @@ import com.example.servicequiznest.service.GroupQuestionService;
 import com.example.servicequiznest.service.GroupService;
 import com.example.servicequiznest.vo.GroupMembershipVo;
 import com.example.servicequiznest.vo.GroupQuestionVo;
+import com.example.servicequiznest.vo.GroupVO;
 import com.example.servicequiznest.vo.MemberVO;
 import com.example.servicequiznest.vo.UserGroup;
 import io.github.biglv666.apigovernance.annotation.RateLimit;
@@ -144,6 +145,18 @@ class GroupControllerTest {
         assertThat(sent.getCode()).isEqualTo(200);
         verify(groupService).sendJoinTokenById(88L, 9L, "一起刷题");
 
+        when(groupService.buildGroupInvitationLink(88L))
+                .thenReturn("https://oj.biglv.asia/groups?groupId=88&token=012345");
+        assertThat(groupController.buildInvitationLink(88L).getData())
+                .isEqualTo("https://oj.biglv.asia/groups?groupId=88&token=012345");
+        verify(groupService).buildGroupInvitationLink(88L);
+
+        CursorPageResult<GroupVO> groupPage = new CursorPageResult<>(
+                List.of(), null, false, 0L);
+        when(groupService.CursorGroups(99L, 10)).thenReturn(groupPage);
+        assertThat(groupController.cursorGroups(99L, 10).getData()).isSameAs(groupPage);
+        verify(groupService).CursorGroups(99L, 10);
+
         List<UserGroup> myGroups = List.of(new UserGroup(
                 88L, "算法小组", GroupMemberRole.MEMBER, 3L, LocalDateTime.now()));
         when(groupService.getAllUserGroup()).thenReturn(myGroups);
@@ -199,6 +212,27 @@ class GroupControllerTest {
     }
 
     @Test
+    @DisplayName("邀请链接接口：POST /{groupId}/invitation-link，链接放 data，不误走 message 重载")
+    void buildInvitationLinkContract() throws NoSuchMethodException {
+        Method method = GroupController.class.getMethod("buildInvitationLink", Long.class);
+        PostMapping mapping = method.getAnnotation(PostMapping.class);
+        assertThat(mapping).isNotNull();
+        assertThat(mapping.value()).containsExactly("/{groupId}/invitation-link");
+        RateLimit rateLimit = method.getAnnotation(RateLimit.class);
+        assertThat(rateLimit).isNotNull();
+        assertThat(rateLimit.limit()).isEqualTo(10);
+        assertThat(rateLimit.window()).isEqualTo(60);
+
+        String link = "https://oj.biglv.asia/groups?groupId=88&token=012345";
+        when(groupService.buildGroupInvitationLink(88L)).thenReturn(link);
+        Result<String> result = groupController.buildInvitationLink(88L);
+        assertThat(result.getCode()).isEqualTo(200);
+        assertThat(result.getData()).isEqualTo(link);
+        assertThat(result.getMessage()).isEqualTo("success");
+        verify(groupService).buildGroupInvitationLink(88L);
+    }
+
+    @Test
     @DisplayName("限流护栏：每条对外路由都有正的 @RateLimit（default-limit=-1 时漏标等于不限流）")
     void everyRouteHasExplicitPositiveRateLimit() {
         assertThat(GroupController.class.getAnnotation(RequestMapping.class)).isNotNull();
@@ -218,7 +252,7 @@ class GroupControllerTest {
                     .isPositive();
             assertThat(rateLimit.window()).as("路由 %s 的 window", method.getName()).isPositive();
         }
-        assertThat(routes).as("应扫描到 19 条路由").isEqualTo(19);
+        assertThat(routes).as("应扫描到 21 条路由").isEqualTo(21);
     }
 
     private boolean isRoute(Method method) {

@@ -50,13 +50,30 @@ public  class RedisContext {
     public static final String SOLUTION_AND_USER_ID = "solution_and_user_id_key:v2";
 
     //================加入小组邀请码==========================
-    /** 小组邀请码 key 前缀：{prefix}:{toUserId}:{groupId} -> 6 位邀请码 */
+    /**
+     * 加入小组邀请码 key 前缀，有两种形态：
+     * <ul>
+     *   <li>{@code {prefix}:{toUserId}:{groupId}} -> 6 位邀请码（站内信定向邀请，绑定被邀请人）</li>
+     *   <li>{@code {prefix}:{groupId}} -> Hash（小组邀请链接，只绑定小组；field=邀请码，value=状态+过期毫秒），
+     *       见 {@link #joinGroupTokenKey(Long)}</li>
+     * </ul>
+     */
     public static final String JOIN_GROUP_TOKEN_KEY = "join_group_token_key";
-    /** 邀请码有效期（秒）。站内信长期保留，但邀请码 7 天后失效，避免旧信被反复利用。 */
+    /** 站内信邀请码有效期（秒）。站内信长期保留，但邀请码 7 天后失效，避免旧信被反复利用。 */
     public static final long JOIN_GROUP_TOKEN_TTL_SECONDS = 7 * 24 * 3600L;
     /** 发送邀请码的防重锁（秒）：双击/并发请求只发一封，锁过期后可重新发送（会生成新码覆盖旧码）。 */
     public static final String JOIN_GROUP_TOKEN_SEND_LOCK_KEY = "join_group_token_send_lock";
     public static final long JOIN_GROUP_TOKEN_SEND_LOCK_SECONDS = 3L;
+
+    /** 小组邀请链接有效期（秒）：24 小时。 */
+    public static final long GROUP_INVITE_LINK_TTL_SECONDS = 24 * 3600L;
+    /** 每个小组最多同时保留的有效邀请链接数。 */
+    public static final int GROUP_INVITE_LINK_LIMIT = 20;
+
+    /** 小组邀请链接 Hash key：{prefix}:{groupId}。 */
+    public static String joinGroupTokenKey(Long groupId) {
+        return JOIN_GROUP_TOKEN_KEY + ":" + groupId;
+    }
 
     //===============已登出的token=========================
     public static final String LOGOUT_TOKEN="logout_token";

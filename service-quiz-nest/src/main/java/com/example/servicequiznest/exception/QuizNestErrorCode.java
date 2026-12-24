@@ -68,6 +68,7 @@ public enum QuizNestErrorCode implements ErrorCode {
     QUESTION_ALREADY_IN_GROUP(4091106, "该题目已在小组题库中，请勿重复添加"),
     QUESTION_CONTENT_DUPLICATED(4091107, "题目内容与已有题目重复，请调整后重试"),
     APPROVE_HAVE_CLASH(4091108,"该请求已被其他人处理，状态为%s"),
+    GROUP_INVITE_LINK_LIMIT_REACHED(4091109, "每个小组最多保留20个有效邀请链接，请等待旧链接失效或使用后重试"),
 
     // ---------- 服务内部 500 ----------
     CREATE_FAILED(5001101, "小组创建失败，请稍后重试"),
@@ -79,7 +80,8 @@ public enum QuizNestErrorCode implements ErrorCode {
     DELETE_GROUP_QUESTION_FAILED(5001107, "删除题目失败请稍后重试"),
     APPROVE_FAILED(5001108, "审批失败，请稍后重试"),
     KICK_MEMBER_FAILED(5001109, "移除成员失败，请稍后重试"),
-    SET_MEMBER_ROLE_FAILED(5001110, "设置成员角色失败，请稍后重试");
+    SET_MEMBER_ROLE_FAILED(5001110, "设置成员角色失败，请稍后重试"),
+    CREATE_GROUP_INVITE_LINK_FAILED(5001111, "生成小组邀请链接失败，请稍后重试");
 
     private final int code;
     private final String message;
